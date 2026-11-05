@@ -79,6 +79,27 @@ pub struct ScannerSettings {
     /// An unparseable value degrades to unpinned rather than failing the scan.
     #[serde(default)]
     pub bucket_timezone: Option<String>,
+    /// Machine labels for session folders mirrored from other machines, as
+    /// `{ "<folder>": "<label>" }`.
+    ///
+    /// Every session file under a listed folder is attributed to that label,
+    /// so the `machine,model` grouping can split usage by machine. The longest
+    /// matching folder wins; see [`crate::machine_label`] for the matching
+    /// rules. A malformed value reads as empty instead of failing the load.
+    #[serde(
+        default,
+        deserialize_with = "crate::machine_label::deserialize_machine_labels_lossy",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub machine_labels: BTreeMap<String, String>,
+    /// Label for session files under no `machineLabels` folder. Unset means
+    /// [`crate::machine_label::DEFAULT_LOCAL_MACHINE_LABEL`].
+    #[serde(
+        default,
+        deserialize_with = "crate::machine_label::deserialize_local_machine_label_lossy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub local_machine_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +154,8 @@ pub struct ScanResult {
     /// user-configured scan roots.
     pub devin_dbs: Vec<PathBuf>,
     /// VS Code Copilot chat session JSONL files discovered under
-    /// `workspaceStorage/*/chatSessions/*.jsonl`.
+    /// `workspaceStorage/*/chatSessions/*.jsonl`, plus the empty-window
+    /// store at `globalStorage/emptyWindowChatSessions/*.jsonl`.
     pub copilot_vscode_sessions: Vec<PathBuf>,
 }
 
@@ -546,6 +568,14 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
                 "*.json" => file_name.ends_with(".json"),
                 "*.json|*.jsonl" => file_name.ends_with(".json") || file_name.ends_with(".jsonl"),
                 "*.jsonl" => file_name.ends_with(".jsonl"),
+                "proma-session" => {
+                    file_name.ends_with(".jsonl")
+                        && file_type.is_file()
+                        && (Path::new(root)
+                            .file_name()
+                            .is_none_or(|n| n != "agent-sessions")
+                            || path.parent() == Some(Path::new(root)))
+                }
                 "prime-agent-session" => {
                     file_name.ends_with(".jsonl") && file_name != "rlm-subagents.jsonl"
                 }
@@ -952,6 +982,25 @@ pub fn built_in_extra_scan_paths_for(
             }
         }
 
+        // OmO's home-agent project store keeps task children under
+        // `~/.omo/agent/projects/<project>-<hash>/senpi-task/children`, keyed by
+        // a hashed name rather than beneath the project's `cwd`.
+        if let Ok(projects) =
+            std::fs::read_dir(join_native_path(Path::new(home_dir), ".omo/agent/projects"))
+        {
+            paths.extend(
+                projects
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path().join("senpi-task").join("children"))
+                    .filter(|children| children.is_dir())
+                    .map(|children| (ClientId::Senpi, children)),
+            );
+        }
+        // Sub-agent runs also land in `~/.omo/memory/agents/<agent>/runtime/transcripts`.
+        paths.push((
+            ClientId::Senpi,
+            join_native_path(Path::new(home_dir), ".omo/memory"),
+        ));
         paths.push((ClientId::Senpi, omo_sessions));
         paths.push((
             ClientId::Senpi,
@@ -1947,12 +1996,35 @@ fn discover_copilot_vscode_sessions(home_dir: &str, use_env_roots: bool) -> Vec<
         home_dir
     )));
 
+    // Chats started in a window with no folder or workspace open live under
+    // User/globalStorage/emptyWindowChatSessions/<sessionId>.jsonl — the same
+    // patch-log format, stored flat without the per-workspace hash and
+    // chatSessions levels. The transient workspaceStorage folder backing such
+    // a window is removed when the window closes, so this directory is the
+    // only durable record of those requests.
+    let mut empty_window_roots: Vec<PathBuf> = Vec::new();
+    empty_window_roots.push(PathBuf::from(format!(
+        "{}/Library/Application Support/Code/User/globalStorage/emptyWindowChatSessions",
+        home_dir
+    )));
+    empty_window_roots.push(PathBuf::from(format!(
+        "{}/.config/Code/User/globalStorage/emptyWindowChatSessions",
+        home_dir
+    )));
+
     if cfg!(target_os = "windows") && use_env_roots {
         if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            roots.push(PathBuf::from(app_data).join("Code/User/workspaceStorage"));
+            let app_data = PathBuf::from(app_data);
+            roots.push(app_data.join("Code/User/workspaceStorage"));
+            empty_window_roots
+                .push(app_data.join("Code/User/globalStorage/emptyWindowChatSessions"));
         }
     }
     roots.push(PathBuf::from(home_dir).join("AppData/Roaming/Code/User/workspaceStorage"));
+    empty_window_roots.push(
+        PathBuf::from(home_dir)
+            .join("AppData/Roaming/Code/User/globalStorage/emptyWindowChatSessions"),
+    );
 
     let mut files: Vec<PathBuf> = Vec::new();
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -1984,6 +2056,27 @@ fn discover_copilot_vscode_sessions(home_dir: &str, use_env_roots: bool) -> Vec<
                 if seen.insert(key) {
                     files.push(path);
                 }
+            }
+        }
+    }
+
+    for empty_window_root in &empty_window_roots {
+        let entries = match std::fs::read_dir(empty_window_root) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".jsonl") {
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(key) {
+                files.push(path);
             }
         }
     }
@@ -2149,6 +2242,7 @@ fn scan_all_clients_with_env_strategy_inner(
                 | ClientId::DevinCli
                 | ClientId::Grok
                 | ClientId::PrimeAgent
+                | ClientId::Proma
         ) {
             continue;
         }
@@ -2171,7 +2265,11 @@ fn scan_all_clients_with_env_strategy_inner(
 
     for (client_id, path) in extra_scan_paths_for(scanner_settings, &enabled_with_lookups) {
         warn_if_escapes_home(Path::new(home_dir), client_id, &path);
-        if client_id == ClientId::DevinCli {
+        if client_id == ClientId::Proma {
+            for root in crate::sessions::proma::session_roots(&path) {
+                push_unique_scan_task(&mut tasks, &mut seen_scan_roots, client_id, root);
+            }
+        } else if client_id == ClientId::DevinCli {
             devin_cli_roots.push(path);
         } else if client_id == ClientId::Grok {
             push_grok_dual_source_scan_tasks(&mut tasks, &mut seen_scan_roots, &path);
@@ -2519,6 +2617,16 @@ fn scan_all_clients_with_env_strategy_inner(
                 ClientId::OpenClaw,
                 legacy_path,
             );
+        }
+    }
+
+    if enabled.contains(&ClientId::Proma) {
+        for relative in [".proma", ".proma-dev"] {
+            for path in crate::sessions::proma::session_roots(&PathBuf::from(join_native(
+                home_dir, relative,
+            ))) {
+                push_unique_scan_task(&mut tasks, &mut seen_scan_roots, ClientId::Proma, path);
+            }
         }
     }
 
@@ -6486,6 +6594,26 @@ mod tests {
     }
 
     #[test]
+    fn test_scan_all_clients_copilot_discovers_empty_window_sessions() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let empty_window_dir =
+            home.join("AppData/Roaming/Code/User/globalStorage/emptyWindowChatSessions");
+        fs::create_dir_all(&empty_window_dir).unwrap();
+        let session = empty_window_dir.join("eeeeeeee-0000-0000-0000-000000000000.jsonl");
+        File::create(&session).unwrap();
+
+        let result = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["copilot".to_string()],
+            false,
+        );
+
+        assert_eq!(result.copilot_vscode_sessions, vec![session.clone()]);
+        assert_eq!(result.get(ClientId::Copilot).len(), 0);
+    }
+
+    #[test]
     fn test_scan_all_clients_copilot_discovers_session_store_db() {
         let dir = TempDir::new().unwrap();
         let home = dir.path();
@@ -9179,6 +9307,45 @@ mod tests {
             "Main sessions in ~/.omo/agent/sessions must be discovered by default"
         );
         assert_eq!(canonical_files.len(), 2);
+    }
+
+    #[test]
+    #[serial]
+    fn test_senpi_discovers_omo_home_agent_project_children_and_memory_transcripts() {
+        let home_dir = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let omo = home_dir.path().join(".omo");
+        let project_child = omo
+            .join("agent/projects/myproj-1a2b3c/senpi-task/children/st_1/sessions/st_1")
+            .join("2026-10-30T00-00-00-000Z_st_1.jsonl");
+        let memory_transcript =
+            omo.join("memory/agents/explorer/runtime/transcripts/0b7c/transcript.jsonl");
+        let unrelated = omo
+            .join("agent/projects/myproj-1a2b3c/other")
+            .join("notes.jsonl");
+        for path in [&project_child, &memory_transcript, &unrelated] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            File::create(path).unwrap();
+        }
+        let _env = senpi_test_env_guard();
+        let _current_dir = CurrentDirGuard::set(elsewhere.path());
+
+        let result =
+            scan_without_extra_dirs(home_dir.path().to_str().unwrap(), &["senpi".to_string()]);
+
+        let canonical_files: HashSet<PathBuf> = result
+            .get(ClientId::Senpi)
+            .iter()
+            .map(|path| path.canonicalize().unwrap())
+            .collect();
+        assert_eq!(
+            canonical_files,
+            HashSet::from([
+                project_child.canonicalize().unwrap(),
+                memory_transcript.canonicalize().unwrap(),
+            ]),
+            "home-agent project task children and memory transcripts must be scanned by default"
+        );
     }
 
     #[test]

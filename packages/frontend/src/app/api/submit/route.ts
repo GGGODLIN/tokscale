@@ -37,10 +37,12 @@ import {
 } from "@/lib/db/dailyBreakdownReported";
 import {
   addClientBreakdownIncrement,
+  applyRecountProofToCell,
   foldParserClientSnapshot,
   planParserHighWaterSubmission,
   scanScopeCoversFullHistory,
   SUPPORTED_VERSIONED_PARSERS,
+  type ClientRecountProof,
   type DeviceParserStates,
   type ParserHighWaterPlan,
 } from "@/lib/db/parserHighWater";
@@ -174,6 +176,36 @@ function expandDaysForReplaceLayouts(
     }
   }
   return layoutOnlyDates;
+}
+
+/**
+ * A recount proof may describe a day the submission does not date at all:
+ * every row the previous generation counted there was a duplicate the
+ * corrected generation drops. Such a day joins the write set as an empty day
+ * so the stored cell can be corrected; nothing else on it is resubmitted.
+ */
+function expandDaysForRecountProofs(
+  daysToProcess: Map<string, SubmissionData["contributions"][number]>,
+  parserPlans: Map<string, ParserHighWaterPlan>,
+  existingDates: ReadonlySet<string>
+): Set<string> {
+  const proofOnlyDates = new Set<string>();
+  for (const [, plan] of parserPlans) {
+    for (const date of plan.recountDays ?? []) {
+      if (!daysToProcess.has(date) && existingDates.has(date)) {
+        daysToProcess.set(date, emptyLayoutDay(date));
+        proofOnlyDates.add(date);
+      }
+    }
+  }
+  return proofOnlyDates;
+}
+
+/** A client's provenance without the floor tag, for a cost known to be complete. */
+function completeCostProvenance(breakdown: ClientBreakdownData) {
+  const provenance = deriveClientBreakdownProvenance(breakdown);
+  delete provenance.costIsComplete;
+  return provenance;
 }
 
 function mergeModelBreakdowns(
@@ -816,6 +848,11 @@ export async function POST(request: Request) {
       // because their presentation surfaces can overlap; the remaining
       // clients use independent device/client ledgers.
       const parserPlans = new Map<string, ParserHighWaterPlan>();
+      const costIncompleteDates = new Set(
+        data.contributions
+          .filter((day) => day.totals?.costIsComplete === false)
+          .map((day) => day.date)
+      );
       for (const [client, supportedVersion] of Object.entries(
         SUPPORTED_VERSIONED_PARSERS
       )) {
@@ -837,6 +874,15 @@ export async function POST(request: Request) {
             return stored ? [[day.date, stored] as const] : [];
           })
         );
+        const state = ownValue(deviceParserStates, client);
+        const persistedVersion = ownValue(
+          submittedDevice.parserVersions as Record<string, number> | undefined,
+          client
+        );
+        const incomingDays = foldParserClientSnapshot(data.contributions, client);
+        const completeDays =
+          !isBackfill &&
+          (data.scanScope?.completeDayClients ?? []).includes(client);
         const plan = planParserHighWaterSubmission({
           client,
           incomingVersion: isBackfill
@@ -848,6 +894,7 @@ export async function POST(request: Request) {
                 client
               ),
           fullHistory: scanScopeCoversFullHistory(data.scanScope, [client]),
+          completeDays,
           retentionFloor: isBackfill
             ? undefined
             : ownValue(
@@ -857,27 +904,50 @@ export async function POST(request: Request) {
                 client
               ),
           existingLegacyDays: existingClientDays,
-          incomingDays: foldParserClientSnapshot(data.contributions, client),
-          state: ownValue(deviceParserStates, client),
-          persistedVersion: ownValue(
-            submittedDevice.parserVersions as Record<string, number> | undefined,
-            client
-          ),
+          incomingDays,
+          state,
+          persistedVersion,
+          recountProof: isBackfill
+            ? undefined
+            : ownValue(
+                (data.scanScope?.recountProofs ?? {}) as Record<
+                  string,
+                  ClientRecountProof
+                >,
+                client
+              ),
+          costIncompleteDates,
         });
         if (plan.mode === "status-quo") continue;
         parserPlans.set(client, plan);
         const label = ownValue(SOURCE_DISPLAY_NAMES, client) ?? client;
         if (plan.mode === "baseline-legacy") {
           warnings.push(
-            `Established the ${label} parser generation ${supportedVersion} baseline; existing same-device history was preserved and only bounded lifetime growth was added.`
+            `Established the ${label} parser generation ${supportedVersion} baseline; existing same-device history was preserved and only bounded growth was added.`
           );
         } else if (plan.mode === "replace") {
           warnings.push(
             `Rewrote ${label} daily layout from the full parser snapshot without changing the lifetime high-water.`
           );
+        } else if (
+          plan.mode === "freeze" &&
+          completeDays &&
+          Object.keys(incomingDays).length > 0 &&
+          (state == null
+            ? persistedVersion == null
+            : state.baselineEstablished === false)
+        ) {
+          warnings.push(
+            `Ignored ${label} changes from this date-bounded submit because this device has no ${label} baseline yet. Run \`tokscale submit\` without a date filter once; later date-bounded submits then count.`
+          );
         } else if (plan.mode === "freeze") {
           warnings.push(
             `Ignored ${label} changes because this parser generation or partial snapshot cannot safely advance the device high-water.`
+          );
+        }
+        if (plan.rejectedRecountDays?.length) {
+          warnings.push(
+            `Ignored the ${label} recount proof for ${plan.rejectedRecountDays.length} day(s) because it does not describe the submitted snapshot; stored history on those days was kept.`
           );
         }
         if (plan.highWaterDeficit) {
@@ -942,6 +1012,13 @@ export async function POST(request: Request) {
       const replaceClients = [...parserPlans]
         .filter(([, plan]) => isReplacePlan(plan))
         .map(([client]) => client);
+      // Recount proofs correct stored cells in place. Each correction is
+      // reported once per client, after the per-day loop has measured what
+      // it actually removed.
+      const recountRemoved = new Map<
+        string,
+        { days: number; tokens: number; cost: number }
+      >();
       // The Antigravity family replaces as one atomic unit, so its credited
       // lifetime cost is one number, captured from the stored rows BEFORE the
       // rewrite can delete the source that carried it. Individual per-client
@@ -969,6 +1046,22 @@ export async function POST(request: Request) {
         existingDeviceDays.map((d) => [d.date, d])
       );
 
+      // A date-bounded submit that declares per-client coverage ships its
+      // `fullHistoryClients` unfiltered (#1513), so the payload dates days
+      // every other scanned client was scoped out of. On a day carrying only
+      // declared-complete cells, another client's absence or a lower day
+      // active time says nothing about stored data — the merge preserves the
+      // stored values either way — so the per-day preserve notices are
+      // suppressed there. Full-history submits and CLIs predating the
+      // per-client declaration are unaffected.
+      const declaredFullHistoryClients = new Set(
+        data.scanScope?.fullHistory === false
+          ? (data.scanScope.fullHistoryClients ?? [])
+          : []
+      );
+      const windowScopedSubmission =
+        !isBackfill && declaredFullHistoryClients.size > 0;
+
       const daysToProcess = new Map(
         data.contributions.map((day) => [day.date, day] as const)
       );
@@ -977,6 +1070,13 @@ export async function POST(request: Request) {
         parserPlans,
         existingDeviceDays
       );
+      for (const date of expandDaysForRecountProofs(
+        daysToProcess,
+        parserPlans,
+        new Set(existingDeviceDays.map((day) => day.date))
+      )) {
+        layoutOnlyDates.add(date);
+      }
 
       // ------------------------------------------
       // STEP 3c: Compute merge results in memory, then batch write
@@ -1074,6 +1174,15 @@ export async function POST(request: Request) {
 
         const existingDay = existingDaysMap.get(incomingDay.date);
 
+        // True only for days whose every incoming cell belongs to a
+        // declared-complete client — the day class a bounded submit's
+        // date-filter exemption introduces outside the requested window.
+        const dayCoveredOnlyByDeclaredClients =
+          windowScopedSubmission &&
+          incomingDay.clients.every((contribution) =>
+            declaredFullHistoryClients.has(contribution.client)
+          );
+
         if (existingDay) {
           const rawExistingBreakdown = (existingDay.sourceBreakdown || {}) as Record<
             string,
@@ -1081,6 +1190,84 @@ export async function POST(request: Request) {
           >;
           const { breakdown: existingClientBreakdown, foldedClientFloors } =
             normalizeClientBreakdownAliases(rawExistingBreakdown);
+          // A recount proof corrects the stored cell FIRST (counts only at the
+          // device's transition; afterwards only a floored cost); today's
+          // bounded increment is then added on top of the corrected cell,
+          // exactly as the planner credited it. The corrected cell is written
+          // directly after the merge: it can be lower than the stored one by
+          // design, which the regression guard would otherwise refuse. A cell
+          // the proof leaves unchanged takes the ordinary increment path.
+          const recountedCells = new Map<string, ClientBreakdownData>();
+          // Clients whose whole cost a complete proof accounts for, so an
+          // earlier floor tag may clear.
+          const provenCostClients = new Set<string>();
+          // Clients whose recounted cost was kept for want of complete
+          // pricing: their cell is a floor whatever this day's pricing.
+          const deferredCostClients = new Set<string>();
+          const incomingCostIsComplete =
+            incomingDay.totals?.costIsComplete ?? true;
+          for (const [client, plan] of plannedIncrementClients) {
+            const stored = ownValue(existingClientBreakdown, client);
+            const proofDay = ownValue(
+              (ownValue(
+                (data.scanScope?.recountProofs ?? {}) as Record<
+                  string,
+                  ClientRecountProof
+                >,
+                client
+              ) ?? {}) as ClientRecountProof,
+              incomingDay.date
+            );
+            if (!stored || !proofDay || !plan.recountDays?.includes(incomingDay.date)) {
+              continue;
+            }
+            // What this snapshot submitted for the client, before the
+            // planner's increment replaced it above: a proof cost counts only
+            // where it is the submitted cost.
+            const submitted = ownValue(
+              foldParserClientSnapshot([incomingDay], client),
+              incomingDay.date
+            );
+            const { cell, removed, changed, costProven, costDeferred } = applyRecountProofToCell(
+              stored,
+              proofDay,
+              submitted,
+              {
+                transition: plan.recountTransition === true,
+                residueModels: ownValue(
+                  plan.residueDays ?? {},
+                  incomingDay.date
+                ),
+                costIsComplete: incomingCostIsComplete,
+                storedCostIsFloor: stored.provenance?.costIsComplete === false,
+                costUnsafeModels: new Set(plan.recountCostUnsafeModels ?? []),
+              }
+            );
+            if (incomingCostIsComplete && costProven) provenCostClients.add(client);
+            if (costDeferred) deferredCostClients.add(client);
+            if (!changed) continue;
+            const increment = incomingClientBreakdown[client];
+            recountedCells.set(
+              client,
+              increment ? addClientBreakdownIncrement(cell, increment) : cell
+            );
+            clientsToMerge.delete(client);
+            delete incomingClientBreakdown[client];
+            // A restated floor can also raise a cost; only removals are reported.
+            const removedCost = Math.max(0, removed.cost);
+            if (removed.tokens > 0 || removedCost > 0 || removed.messages > 0) {
+              const total = recountRemoved.get(client) ?? {
+                days: 0,
+                tokens: 0,
+                cost: 0,
+              };
+              total.days += 1;
+              total.tokens += removed.tokens;
+              total.cost += removedCost;
+              recountRemoved.set(client, total);
+            }
+          }
+
           for (const [client] of plannedIncrementClients) {
             const increment = incomingClientBreakdown[client];
             if (increment) {
@@ -1095,7 +1282,8 @@ export async function POST(request: Request) {
             incomingClientBreakdown,
             clientsToMerge,
             foldedClientFloors,
-            incomingDay.totals?.costIsComplete ?? true
+            incomingDay.totals?.costIsComplete ?? true,
+            dayCoveredOnlyByDeclaredClients
           );
           warnings.push(
             ...mergeResult.warnings.map((warning) => `Day ${incomingDay.date}: ${warning}`)
@@ -1103,17 +1291,55 @@ export async function POST(request: Request) {
           if (
             existingDay.activeTimeMs != null &&
             incomingDay.activeTimeMs != null &&
-            incomingDay.activeTimeMs < existingDay.activeTimeMs
+            incomingDay.activeTimeMs < existingDay.activeTimeMs &&
+            // Same suppression: outside the bounded window the day's incoming
+            // active time is structurally partial (only declared clients
+            // contribute), and the monotonic guard keeps the stored value
+            // regardless of this notice.
+            !dayCoveredOnlyByDeclaredClients
           ) {
             warnings.push(
               `Day ${incomingDay.date}: Preserved ${existingDay.activeTimeMs}ms active time because this same-device resubmit reported only ${incomingDay.activeTimeMs}ms.`
             );
           }
           const mergedClientBreakdown = mergeResult.merged;
+          for (const [client, cell] of recountedCells) {
+            // The corrected amounts are written as they are: where pricing
+            // could not vouch for the proof's cost, the stored cost was left in
+            // place as a floor. The cell is tagged as a floor when this
+            // snapshot is incomplete, when such a cost was kept, or when it was
+            // tagged before and the proof does not account for its whole
+            // cost.
+            const keepsFloor =
+              !incomingCostIsComplete ||
+              deferredCostClients.has(client) ||
+              (ownValue(existingClientBreakdown, client)?.provenance
+                ?.costIsComplete === false &&
+                !provenCostClients.has(client));
+            const provenance = completeCostProvenance(cell);
+            const written: ClientBreakdownData = {
+              ...cell,
+              provenance: keepsFloor
+                ? { ...provenance, costIsComplete: false }
+                : provenance,
+            };
+            // A cell the proof empties entirely (every stored row was a
+            // duplicate) leaves nothing to keep; dropping it lets an
+            // otherwise empty day row go with it below.
+            if (written.tokens === 0 && written.messages === 0 && written.cost === 0) {
+              delete mergedClientBreakdown[client];
+            } else {
+              mergedClientBreakdown[client] = written;
+            }
+          }
           for (const [client] of plannedIncrementClients) {
             const merged = mergedClientBreakdown[client];
-            if (
-              merged &&
+            if (!merged || recountedCells.has(client)) continue;
+            if (provenCostClients.has(client)) {
+              // A complete proof accounts for the cell's whole stored cost, so
+              // an earlier floor clears; no amount changes.
+              merged.provenance = completeCostProvenance(merged);
+            } else if (
               ownValue(existingClientBreakdown, client)?.provenance
                 ?.costIsComplete === false
             ) {
@@ -1123,6 +1349,7 @@ export async function POST(request: Request) {
               };
             }
           }
+
           // A preserved fold must keep its ORIGINAL raw alias keys in storage
           // (e.g. both "kilocode" and "kilo"), not the collapsed sum: the
           // collapsed form is indistinguishable from real usage, so writing it
@@ -1209,6 +1436,14 @@ export async function POST(request: Request) {
         replaceCostFloors,
         incompleteReplaceClients
       );
+      for (const [client, removed] of recountRemoved) {
+        const label = ownValue(SOURCE_DISPLAY_NAMES, client) ?? client;
+        warnings.push(
+          `Corrected ${label} history on ${removed.days} day(s) from its parser recount proof: removed ${removed.tokens.toLocaleString(
+            "en-US"
+          )} tokens and $${removed.cost.toFixed(4)} the previous parser generation had double counted. Stored usage the proof does not describe was kept.`
+        );
+      }
       if (antigravityReplacing && antigravityFamilyFloor > 0) {
         reapplyReplaceFamilyCostFloor(
           mergedRows,
@@ -1384,7 +1619,7 @@ export async function POST(request: Request) {
           // columns used (migrations 0015/0016).
           dateStart: sql<string>`COALESCE(MIN(CASE WHEN ${dailyBreakdown.tokens} > 0 THEN ${dailyBreakdown.date} END), MIN(${dailyBreakdown.date}))`,
           dateEnd: sql<string>`COALESCE(MAX(CASE WHEN ${dailyBreakdown.tokens} > 0 THEN ${dailyBreakdown.date} END), MAX(${dailyBreakdown.date}))`,
-          activeDays: sql<number>`COUNT(DISTINCT CASE WHEN ${dailyBreakdown.tokens} > 0 THEN ${dailyBreakdown.date} END)::int`,
+          activeDays: sql<number>`COUNT(DISTINCT CASE WHEN ${dailyBreakdown.tokens} > 0 OR ${dailyBreakdown.cost} > 0 THEN ${dailyBreakdown.date} END)::int`,
           rowCount: sql<number>`COUNT(*)::int`,
           // One floored day on ONE device makes the summed total a lower bound,
           // so completeness composes with AND, not OR (#1044). COALESCE covers

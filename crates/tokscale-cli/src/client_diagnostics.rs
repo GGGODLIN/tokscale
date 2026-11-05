@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use tokscale_core::ClientId;
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,8 +25,42 @@ const CLAUDE_DESKTOP_MESSAGE: &str =
 
 const CLAUDE_DESKTOP_HELP: &str = "All model IDs with recorded usage are accepted. Undated cumulative balances appear only in all-time local totals; truncated trees, counter resets and chats without usage can leave gaps. Dates and tokens are never inferred from chat text.";
 
-pub fn diagnostics_for_clients_row(home_dir: &Path, use_env_roots: bool) -> Vec<ClientDiagnostic> {
-    claude_diagnostics(home_dir, use_env_roots, true)
+/// Terminal color for a diagnostic headline. Informational notes are dimmed so
+/// static coverage notes do not look like setup problems; warnings and any
+/// other severity stay yellow.
+pub fn severity_color(severity: &str) -> colored::Color {
+    match severity {
+        "info" => colored::Color::BrightBlack,
+        _ => colored::Color::Yellow,
+    }
+}
+
+pub fn diagnostics_for_clients_row(
+    client: ClientId,
+    home_dir: &Path,
+    use_env_roots: bool,
+) -> Vec<ClientDiagnostic> {
+    match client {
+        ClientId::Claude => {
+            let mut diagnostics = claude_diagnostics(home_dir, use_env_roots, true);
+            diagnostics.push(ClientDiagnostic {
+                code: "claude_cloud_history_not_synced",
+                severity: "info",
+                message: "Claude Code cloud sessions are not fetched automatically.",
+                help: "Only locally available transcripts and retained Claude Desktop cache entries with recorded usage can be counted. Retained history may be incomplete; missing tokens are not inferred from conversation text.",
+                paths: Vec::new(),
+            });
+            diagnostics
+        }
+        ClientId::Codex => vec![ClientDiagnostic {
+            code: "codex_cloud_history_not_synced",
+            severity: "info",
+            message: "Codex cloud task history is not fetched automatically.",
+            help: "Run tokscale codex activity for a separate account snapshot. Its token accounting may differ from local rollouts, so account-minus-local is not a cloud usage total.",
+            paths: Vec::new(),
+        }],
+        _ => Vec::new(),
+    }
 }
 
 pub fn diagnostics_for_empty_explicit_report(
@@ -131,4 +166,18 @@ fn diagnostic_paths(claude_root: &Path, desktop_paths: Vec<PathBuf>) -> Vec<Diag
     }
 
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::severity_color;
+    use colored::Color;
+
+    #[test]
+    fn severity_color_dims_info_and_keeps_warning_yellow() {
+        assert_eq!(severity_color("info"), Color::BrightBlack);
+        assert_eq!(severity_color("warning"), Color::Yellow);
+        assert_eq!(severity_color("error"), Color::Yellow);
+        assert_eq!(severity_color(""), Color::Yellow);
+    }
 }

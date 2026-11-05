@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 use tokscale_core::ClientId;
 
-use crate::commands::usage::{UsageFetchReport, UsageOutput};
+use crate::commands::usage::{UsageAccount, UsageFetchReport, UsageOutput};
 use crate::ClientFilter;
 
 use ratatui::style::Color;
@@ -27,7 +27,7 @@ use super::glyph_probe::AmbientWidth;
 use super::i18n::{format_count, tr, MessageKey, TuiLanguage};
 use super::privacy::looks_like_email;
 use super::settings::{Settings, TabSortSetting, TuiViewSettings};
-use super::themes::{Theme, ThemeName};
+use super::themes::{terminal_prefers_light, Theme, ThemeName};
 use super::ui::dialog::{ClientPickerDialog, ConfirmDialog, DialogStack, LanguagePickerDialog};
 use super::ui::widgets::{get_model_color, get_provider_from_model, get_provider_shade};
 use crate::ui_glyphs::Glyphs;
@@ -636,7 +636,10 @@ impl App {
                 .parse()
                 .unwrap_or_else(|_| settings.theme_name())
         };
-        let theme = if settings.tui_light_mode {
+        let light_mode = settings
+            .tui_light_mode
+            .unwrap_or_else(|| terminal_prefers_light(std::env::vars()));
+        let theme = if light_mode {
             Theme::from_name_for_current_terminal_light(theme_name)
         } else {
             Theme::from_name_for_current_terminal(theme_name)
@@ -1392,6 +1395,11 @@ impl App {
     }
 
     fn fetch_subscription_usage_with_status(&mut self, preserve_status: bool) {
+        if tokscale_core::network::is_offline() {
+            self.usage_fetch_attempted = true;
+            self.set_status("Offline: showing cached usage; refresh requires online mode");
+            return;
+        }
         if self.usage_rx.is_some() {
             if preserve_status {
                 self.usage_fetch_preserve_status = true;
@@ -1490,6 +1498,9 @@ impl App {
     /// stats are missing or older than the cache TTL. Attempts are throttled
     /// so an offline machine or expired token does not retry on every tick.
     fn maybe_refresh_remote_stats(&mut self) {
+        if tokscale_core::network::is_offline() {
+            return;
+        }
         const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
         if self.remote_stats_rx.is_some() {
@@ -1604,6 +1615,10 @@ impl App {
     }
 
     fn start_codex_login(&mut self) {
+        if tokscale_core::network::is_offline() {
+            self.set_status("Codex login is unavailable in offline mode");
+            return;
+        }
         if self.codex_login_rx.is_some() {
             self.set_status("Codex login already in progress");
             return;
@@ -1645,12 +1660,11 @@ impl App {
     }
 
     fn confirm_codex_account_switch(&mut self, account_id: &str) {
-        if self.subscription_usage.iter().any(|usage| {
-            usage
-                .account
-                .as_ref()
-                .is_some_and(|account| account.id == account_id && account.is_active)
-        }) {
+        let Some(account) = self.saved_codex_account(account_id) else {
+            self.set_status("Codex account not found");
+            return;
+        };
+        if account.is_active {
             self.set_status("Codex account already active");
             return;
         }
@@ -1666,12 +1680,11 @@ impl App {
     }
 
     fn confirm_codex_account_removal(&mut self, account_id: &str) {
-        if self.subscription_usage.iter().any(|usage| {
-            usage
-                .account
-                .as_ref()
-                .is_some_and(|account| account.id == account_id && account.is_active)
-        }) {
+        let Some(account) = self.saved_codex_account(account_id) else {
+            self.set_status("Codex account not found");
+            return;
+        };
+        if account.is_active {
             self.set_status("Switch Codex accounts before removing the current account");
             return;
         }
@@ -1703,6 +1716,16 @@ impl App {
         if let Some(account_id) = account_id {
             self.reset_codex_rate_limits(&account_id);
         }
+    }
+
+    /// Only Codex cards carry saved Codex identities; other providers reuse
+    /// the account slot for things the Codex store does not own.
+    fn saved_codex_account(&self, account_id: &str) -> Option<&UsageAccount> {
+        self.subscription_usage
+            .iter()
+            .filter(|usage| usage.provider == "Codex")
+            .filter_map(|usage| usage.account.as_ref())
+            .find(|account| account.id == account_id)
     }
 
     fn codex_account_label(&self, account_id: &str) -> String {
@@ -1839,6 +1862,10 @@ impl App {
     }
 
     fn reset_codex_rate_limits(&mut self, account_id: &str) {
+        if tokscale_core::network::is_offline() {
+            self.set_status("Codex reset is unavailable in offline mode");
+            return;
+        }
         if self.codex_reset_rx.is_some() {
             self.set_status("Codex reset already in progress");
             return;
@@ -2355,7 +2382,7 @@ impl App {
 
     fn cycle_theme(&mut self) {
         let new_theme = self.theme.name.next();
-        self.theme = if self.settings.tui_light_mode {
+        self.theme = if self.theme.is_light() {
             Theme::from_name_for_current_terminal_light(new_theme)
         } else {
             Theme::from_name_for_current_terminal(new_theme)
@@ -2373,20 +2400,16 @@ impl App {
         }
     }
     fn toggle_light_mode(&mut self) {
-        self.settings.tui_light_mode = !self.settings.tui_light_mode;
-        let light_mode = self.settings.tui_light_mode;
+        let light_mode = !self.theme.is_light();
+        self.settings.tui_light_mode = Some(light_mode);
         let name = self.theme.name;
-        self.theme = if self.settings.tui_light_mode {
+        self.theme = if light_mode {
             Theme::from_name_for_current_terminal_light(name)
         } else {
             Theme::from_name_for_current_terminal(name)
         };
         self.dialog_stack.set_theme(self.theme.clone());
-        let state = if self.settings.tui_light_mode {
-            "on"
-        } else {
-            "off"
-        };
+        let state = if light_mode { "on" } else { "off" };
         if let Err(e) = Settings::update_and_save("tuiLightMode", light_mode) {
             self.set_status(&format!("Light mode: {} (save failed: {})", state, e));
         } else {
@@ -3455,6 +3478,7 @@ mod tests {
                 session_count: 1,
                 workspace_key: None,
                 workspace_label: None,
+                machine: None,
                 group_key: String::new(),
                 daily: Vec::new(),
             },
@@ -3469,6 +3493,7 @@ mod tests {
                 session_count: 1,
                 workspace_key: None,
                 workspace_label: None,
+                machine: None,
                 group_key: String::new(),
                 daily: Vec::new(),
             },
@@ -3511,6 +3536,7 @@ mod tests {
                 session_count: 1,
                 workspace_key: None,
                 workspace_label: None,
+                machine: None,
                 group_key: String::new(),
                 daily: Vec::new(),
             },
@@ -3525,6 +3551,7 @@ mod tests {
                 session_count: 1,
                 workspace_key: None,
                 workspace_label: None,
+                machine: None,
                 group_key: String::new(),
                 daily: Vec::new(),
             },
@@ -3566,6 +3593,7 @@ mod tests {
             session_count: 1,
             workspace_key: None,
             workspace_label: None,
+            machine: None,
             group_key: String::new(),
             daily: Vec::new(),
         }];
@@ -3729,6 +3757,7 @@ mod tests {
 
     fn usage_output(provider: &str, account: Option<UsageAccount>) -> UsageOutput {
         UsageOutput {
+            freshness: None,
             provider: provider.to_string(),
             account,
             credential_source: None,
@@ -3878,6 +3907,7 @@ mod tests {
                 session_count: 1,
                 workspace_key: None,
                 workspace_label: None,
+                machine: None,
                 group_key: String::new(),
                 daily: Vec::new(),
             })
@@ -4672,6 +4702,7 @@ mod tests {
             client: "claude".to_string(),
             workspace_key: None,
             workspace_label: None,
+            machine: None,
             tokens: TokenBreakdown::default(),
             cost,
             performance: Default::default(),
@@ -5181,6 +5212,7 @@ mod tests {
             ])
             .env(MARKER, test_name)
             .env("TOKSCALE_CONFIG_DIR", temp.path())
+            .env_remove("COLORFGBG")
             .output()
             .unwrap();
         assert!(
@@ -5191,6 +5223,83 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         false
+    }
+
+    #[test]
+    fn tui_follows_terminal_background_without_saved_light_mode() {
+        if !settings_test_runs_in_child("tui_follows_terminal_background_without_saved_light_mode")
+        {
+            return;
+        }
+
+        let path = crate::paths::get_config_dir().join("settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // SAFETY: this body runs alone in a dedicated child test process.
+        unsafe { env::set_var("COLORFGBG", "0;15") };
+
+        fs::write(&path, b"{}").unwrap();
+        assert!(make_app().theme.is_light());
+
+        fs::write(&path, br#"{"tuiLightMode":false}"#).unwrap();
+        assert!(!make_app().theme.is_light());
+
+        unsafe { env::set_var("COLORFGBG", "15;0") };
+        fs::write(&path, b"{}").unwrap();
+        assert!(!make_app().theme.is_light());
+
+        fs::write(&path, br#"{"tuiLightMode":true}"#).unwrap();
+        assert!(make_app().theme.is_light());
+    }
+
+    #[test]
+    fn offline_tui_blocks_background_and_interactive_network_actions() {
+        if !settings_test_runs_in_child(
+            "offline_tui_blocks_background_and_interactive_network_actions",
+        ) {
+            return;
+        }
+        tokscale_core::network::go_offline();
+        let mut app = make_app();
+        app.usage_fetcher = || panic!("offline usage must not start a fetcher");
+        app.start_codex_login();
+        assert!(!app.is_codex_login_running());
+        app.reset_codex_rate_limits("offline-test-account");
+        assert!(app.codex_reset_rx.is_none());
+        app.maybe_refresh_remote_stats();
+        assert!(app.remote_stats_rx.is_none());
+        assert!(app.remote_stats_last_attempt.is_none());
+        app.current_tab = Tab::Usage;
+        app.refresh_usage();
+        assert!(app.usage_rx.is_none());
+        assert!(app.usage_fetch_attempted);
+        assert!(!crate::should_auto_sync_cursor_for_local_report(
+            &None, &None
+        ));
+        assert!(crate::amp::auto_sync_status().warning.is_none());
+        assert!(
+            crate::tui::remote::fetch_remote_stats("fixture", "fixture", "http://127.0.0.1:9")
+                .unwrap_err()
+                .to_string()
+                .contains("offline")
+        );
+
+        app.background_loading = false;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::ui::render(frame, &mut app))
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(
+            rendered.contains("Offline: showing cached usage"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -5388,7 +5497,7 @@ mod tests {
                 if event.code == KeyCode::Char('p') {
                     assert_eq!(app.theme.name, ThemeName::Blue.next());
                 } else {
-                    assert!(app.settings.tui_light_mode);
+                    assert_eq!(app.settings.tui_light_mode, Some(true));
                 }
             }
         }
@@ -5531,6 +5640,34 @@ mod tests {
         assert_eq!(app.subscription_usage.len(), 1);
         assert_eq!(app.subscription_usage[0].provider, "Codex");
         assert_eq!(app.status_message.as_deref(), Some("Usage data loaded"));
+    }
+
+    #[test]
+    fn test_usage_initial_tab_schedules_background_load() {
+        let app = App::new_with_cached_data(
+            TuiConfig {
+                initial_tab: Some(Tab::Usage),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(app.current_tab, Tab::Usage);
+        assert!(app.usage_fetch_attempted);
+        assert!(app.is_fetching_usage());
+    }
+
+    #[test]
+    fn test_pending_usage_load_keeps_quit_responsive_without_another_fetch() {
+        let mut app = make_app();
+        app.current_tab = Tab::Usage;
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        app.usage_rx = Some(receiver);
+        app.usage_fetcher = || panic!("a pending Usage load must not create another fetch");
+        app.refresh_usage();
+        assert!(app.is_fetching_usage());
+        assert!(app.handle_key_event(key(KeyCode::Char('q'))));
+        assert!(app.should_quit);
     }
 
     #[test]
@@ -5836,10 +5973,18 @@ mod tests {
     #[test]
     fn test_handle_mouse_click_codex_remove_opens_confirmation_dialog() {
         let mut app = make_app();
+        app.subscription_usage = vec![usage_output(
+            "Codex",
+            Some(UsageAccount {
+                id: "acct_personal".to_string(),
+                label: Some("personal".to_string()),
+                is_active: false,
+            }),
+        )];
         app.add_click_area(
             Rect::new(0, 0, 10, 2),
             ClickAction::CodexRemoveAccount {
-                account_id: "acct_work".to_string(),
+                account_id: "acct_personal".to_string(),
             },
         );
 
@@ -5882,6 +6027,80 @@ mod tests {
             app.status_message.as_deref(),
             Some("Switch Codex accounts before removing the current account")
         );
+    }
+
+    /// Antigravity model groups and MiniMax Token Plan sites reuse the account
+    /// slot. A Use/Remove click carrying one of their ids, whether or not it is
+    /// marked active, must be refused before any Codex dialog opens; the same
+    /// id on a Codex card is accepted (positive control).
+    #[test]
+    fn test_codex_account_actions_refuse_ids_from_non_codex_cards() {
+        let click = |app: &mut App, action: ClickAction| {
+            app.click_areas.clear();
+            app.add_click_area(Rect::new(0, 0, 10, 2), action);
+            app.handle_mouse_event(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+
+        for provider in ["Antigravity", "MiniMax Token Plan"] {
+            for is_active in [false, true] {
+                for remove in [false, true] {
+                    let mut app = make_app();
+                    app.subscription_usage = vec![usage_output(
+                        provider,
+                        Some(UsageAccount {
+                            id: "external_account".to_string(),
+                            label: None,
+                            is_active,
+                        }),
+                    )];
+                    let account_id = "external_account".to_string();
+                    let action = if remove {
+                        ClickAction::CodexRemoveAccount { account_id }
+                    } else {
+                        ClickAction::CodexUseAccount { account_id }
+                    };
+
+                    click(&mut app, action);
+
+                    assert!(
+                        !app.dialog_stack.is_active(),
+                        "{provider} active={is_active} remove={remove}"
+                    );
+                    assert_eq!(
+                        app.status_message.as_deref(),
+                        Some("Codex account not found"),
+                        "{provider} active={is_active} remove={remove}"
+                    );
+                }
+            }
+        }
+
+        for remove in [false, true] {
+            let mut app = make_app();
+            app.subscription_usage = vec![usage_output(
+                "Codex",
+                Some(UsageAccount {
+                    id: "external_account".to_string(),
+                    label: None,
+                    is_active: false,
+                }),
+            )];
+            let account_id = "external_account".to_string();
+            let action = if remove {
+                ClickAction::CodexRemoveAccount { account_id }
+            } else {
+                ClickAction::CodexUseAccount { account_id }
+            };
+
+            click(&mut app, action);
+
+            assert!(app.dialog_stack.is_active(), "remove={remove}");
+        }
     }
 
     #[test]
@@ -6212,6 +6431,7 @@ mod tests {
             client: "claude".to_string(),
             workspace_key: workspace.map(String::from),
             workspace_label: workspace.map(String::from),
+            machine: None,
             tokens: TokenBreakdown::default(),
             cost,
             performance: Default::default(),
@@ -6365,6 +6585,7 @@ mod tests {
                 client: "claude".to_string(),
                 workspace_key: None,
                 workspace_label: None,
+                machine: None,
                 tokens: TokenBreakdown::default(),
                 cost: 10.0,
                 performance: Default::default(),
@@ -6379,6 +6600,7 @@ mod tests {
                 client: "codex".to_string(),
                 workspace_key: None,
                 workspace_label: None,
+                machine: None,
                 tokens: TokenBreakdown::default(),
                 cost: 1.0,
                 performance: Default::default(),
@@ -6438,6 +6660,7 @@ mod tests {
                 client: "claude".to_string(),
                 workspace_key: None,
                 workspace_label: None,
+                machine: None,
                 tokens: TokenBreakdown::default(),
                 cost: 10.0,
                 performance: Default::default(),
@@ -6452,6 +6675,7 @@ mod tests {
                 client: "codex".to_string(),
                 workspace_key: None,
                 workspace_label: None,
+                machine: None,
                 tokens: TokenBreakdown::default(),
                 cost: 5.0,
                 performance: Default::default(),
@@ -6490,6 +6714,7 @@ mod tests {
             client: "opencode".to_string(),
             workspace_key: None,
             workspace_label: None,
+            machine: None,
             tokens: TokenBreakdown::default(),
             cost: 3.0,
             performance: Default::default(),
