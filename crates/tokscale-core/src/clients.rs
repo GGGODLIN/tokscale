@@ -1142,7 +1142,35 @@ define_clients!(
         parse_local: true,
         submit_default: true
     },
-    Magpie = 59 => {
+    Bb = 59 => {
+        id: "bb",
+        display: "BB",
+        logo: Some("https://github.com/get-bb.png"),
+        root: PathRoot::EnvVar {
+            var: "BB_DATA_DIR",
+            fallback_relative: ".bb",
+        },
+        relative: "bb.db",
+        pattern: "bb.db",
+        headless: false,
+        parse_local: true,
+        submit_default: true
+    },
+    Qoder = 60 => {
+        id: "qoder",
+        display: "Qoder",
+        logo: None,
+        root: PathRoot::EnvVar {
+            var: "QODER_CONFIG_DIR",
+            fallback_relative: ".qoder",
+        },
+        relative: "projects",
+        pattern: "*.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
+    },
+    Magpie = 61 => {
         id: "magpie",
         display: "Magpie gateway",
         logo: None,
@@ -1270,7 +1298,28 @@ mod tests {
 
     #[test]
     fn test_client_id_count() {
-        assert_eq!(ClientId::COUNT, 60);
+        assert_eq!(ClientId::COUNT, 62);
+    }
+
+    #[test]
+    fn test_qoder_client_registered_as_local_session_source() {
+        let client = ClientId::from_str("qoder").expect("qoder client should be registered");
+        assert_eq!(client.display_name(), "Qoder");
+        assert_eq!(client.data().relative_path, "projects");
+        assert_eq!(client.data().pattern, "*.jsonl");
+        assert!(client.data().parse_local);
+        assert!(client.data().submit_default);
+        assert!(!client.data().headless);
+    }
+
+    #[test]
+    fn test_bb_client_registered_as_local_session_source() {
+        let client = ClientId::from_str("bb").expect("bb client should be registered");
+        assert_eq!(client.data().relative_path, "bb.db");
+        assert_eq!(client.data().pattern, "bb.db");
+        assert!(client.data().parse_local);
+        assert!(client.data().submit_default);
+        assert!(!client.data().headless);
     }
 
     #[test]
