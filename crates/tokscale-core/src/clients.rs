@@ -1170,7 +1170,21 @@ define_clients!(
         parse_local: true,
         submit_default: true
     },
-    Magpie = 61 => {
+    // Capy (capy.ai) runs its agent loop on Capy's servers, including local
+    // threads and connected subscriptions such as Codex, so no token record is
+    // written locally. `tokscale capy sync` caches rows from Capy's usage API.
+    Capy = 61 => {
+        id: "capy",
+        display: "Capy",
+        logo: None,
+        root: PathRoot::Config,
+        relative: "capy-cache",
+        pattern: "usage*.json",
+        headless: false,
+        parse_local: true,
+        submit_default: true
+    },
+    Magpie = 62 => {
         id: "magpie",
         display: "Magpie gateway",
         logo: None,
@@ -1298,7 +1312,7 @@ mod tests {
 
     #[test]
     fn test_client_id_count() {
-        assert_eq!(ClientId::COUNT, 62);
+        assert_eq!(ClientId::COUNT, 63);
     }
 
     #[test]

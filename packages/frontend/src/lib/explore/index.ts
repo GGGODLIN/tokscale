@@ -7,10 +7,12 @@
  * when the database is not configured; it never publishes invented activity.
  */
 import { fixtureAgents, fixtureHumans, fixtureModelDetail, fixtureModels, fixtureSnapshot, fixtureCoverage } from "./fixtures";
+import { isIdentifiedModelKey, modelKey } from "./modelKey";
 import { pageRows, rankRows, indexableModelKeys } from "./rollup";
 import type {
   AgentUsageRow,
   CommunitySnapshot,
+  Coverage,
   HumanRow,
   LeaderboardQuery,
   ModelDetail,
@@ -64,6 +66,23 @@ export async function getHumansLeaderboard(q: LeaderboardQuery = {}): Promise<Ra
 }
 
 /**
+ * The profile the home page features: `username`'s row, with their real rank in
+ * `period`. The period rollup keeps the top 1,000 humans by tokens. When the
+ * account is not among them, which includes having no public usage in the period,
+ * the first-ranked human takes its place so the section is not empty.
+ */
+export async function getFeaturedHuman(
+  username: string,
+  period: ExplorePeriod = "30d",
+): Promise<{ human: HumanRow | null; coverage: Coverage }> {
+  const { humans, coverage } = hasDatabase()
+    ? await (await loadDb()).getPeriodRollup(period)
+    : { humans: fixtureHumans(period), coverage: fixtureCoverage(period) };
+  const wanted = username.toLowerCase();
+  return { human: humans.find((h) => h.username.toLowerCase() === wanted) ?? humans[0] ?? null, coverage };
+}
+
+/**
  * Detail for one model. `key` may be any spelling of the model id; the result's
  * `model.key` is canonical, so a page can redirect when they differ. Returns
  * null for unknown or unidentified models, and for a known model without
@@ -72,6 +91,19 @@ export async function getHumansLeaderboard(q: LeaderboardQuery = {}): Promise<Ra
 export async function getModelDetail(key: string, period: ExplorePeriod = "30d"): Promise<ModelDetail | null> {
   if (!hasDatabase()) return fixtureModelDetail(key, period);
   return (await loadDb()).getModelDetailCached(key, period);
+}
+
+/**
+ * A model's leaderboard row in `period`: its name, lab, active users and tokens.
+ * It comes from the period rollup the leaderboards already cache, so unlike
+ * getModelDetail it never scans usage. Null where getModelDetail is null.
+ */
+export async function getModelSummary(key: string, period: ExplorePeriod = "30d"): Promise<ModelUsageRow | null> {
+  if (!hasDatabase()) return fixtureModels(period).find((m) => m.key === key) ?? null;
+  const canonical = modelKey(key);
+  if (!isIdentifiedModelKey(canonical)) return null;
+  const rollup = await (await loadDb()).getPeriodRollup(period);
+  return rollup.models.find((m) => m.key === canonical) ?? null;
 }
 
 export async function getCommunitySnapshot(period: ExplorePeriod = "30d"): Promise<CommunitySnapshot> {

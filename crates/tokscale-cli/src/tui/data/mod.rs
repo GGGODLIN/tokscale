@@ -2440,7 +2440,8 @@ mod tests {
         assert_eq!(clients[58], ClientId::Proma);
         assert_eq!(clients[59], ClientId::Bb);
         assert_eq!(clients[60], ClientId::Qoder);
-        assert_eq!(clients[61], ClientId::Magpie);
+        assert_eq!(clients[61], ClientId::Capy);
+        assert_eq!(clients[62], ClientId::Magpie);
     }
 
     #[test]
@@ -2507,6 +2508,7 @@ mod tests {
             "Proma",
             "BB",
             "Qoder",
+            "Capy",
             "Magpie gateway",
         ];
 
@@ -2706,6 +2708,10 @@ mod tests {
         assert_eq!(
             crate::tui::client_ui::from_hotkey('Q'),
             Some(ClientId::Qoder)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('!'),
+            Some(ClientId::Capy)
         );
         assert_eq!(
             crate::tui::client_ui::from_hotkey(';'),

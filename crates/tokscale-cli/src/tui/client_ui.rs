@@ -87,8 +87,11 @@ pub const CLIENT_UI: [ClientUi; ClientId::COUNT] = [
     ClientUi { hotkey: 'Z' },
     // Qoder: uppercase `Q` stays mnemonic while lowercase `q` belongs to ZCode.
     ClientUi { hotkey: 'Q' },
+    // Capy: every letter in both cases and every digit is taken (`s` is the
+    // global "sources" picker binding), so the first punctuation slot is used.
+    ClientUi { hotkey: '!' },
     // Magpie: `0`-`9`, `A`-`Z`, and `a`-`z` (except global `s`) are all taken,
-    // so `;` keeps `from_hotkey` injective without colliding with `Bb` (`Z`).
+    // so `;` keeps `from_hotkey` injective without colliding with `Bb` (`Z`) or `Capy` (`!`).
     ClientUi { hotkey: ';' },
 ];
 
